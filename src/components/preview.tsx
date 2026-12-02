@@ -1,6 +1,13 @@
 "use client";
 import { type Clip, type Grid, validateGrid } from "@/lib/model";
-import { atlas, download, fileName, pngBlob, sliceClip } from "@/lib/sprites";
+import {
+  atlas,
+  download,
+  fileName,
+  loadImage,
+  pngBlob,
+  sliceClip,
+} from "@/lib/sprites";
 import {
   ArrowLeft,
   ArrowRight,
@@ -15,11 +22,10 @@ import {
   RotateCcw,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-
 type Props = {
   clip?: Clip;
   master: string | null;
-  sampleImage: string;
+  masterPixels: number;
   flipped: boolean;
   onFlip: () => void;
   onChange: (c: Clip) => void;
@@ -29,7 +35,7 @@ type Props = {
 export default function Preview({
   clip,
   master,
-  sampleImage,
+  masterPixels,
   flipped,
   onFlip,
   onChange,
@@ -52,17 +58,22 @@ export default function Preview({
   const [sheetOpen, setSheetOpen] = useState(false);
   const [timelineOpen, setTimelineOpen] = useState(false);
   const canvas = useRef<HTMLCanvasElement>(null);
-  const drag = useRef<{ x: number; y: number; px: number; py: number } | null>(
-    null,
-  );
+  const drag = useRef<{
+    x: number;
+    y: number;
+    px: number;
+    py: number;
+  } | null>(null);
   const image = clip?.image,
     grid = clip?.grid,
     pixels = clip?.pixels,
-    source = clip?.source;
+    source = clip?.source,
+    reviewWarnings = clip?.reviewWarnings,
+    action = clip?.action;
   useEffect(() => {
     if (!image || !grid || !pixels || !source) return;
     let canceled = false;
-    sliceClip({ image, grid, pixels, source } as Clip)
+    sliceClip({ image, grid, pixels, source, reviewWarnings, action } as Clip)
       .then((r) => {
         if (!canceled) {
           setResult({ ...r, image, grid, pixels });
@@ -78,7 +89,7 @@ export default function Preview({
     return () => {
       canceled = true;
     };
-  }, [image, grid, pixels, source]);
+  }, [image, grid, pixels, source, reviewWarnings, action]);
   const frames =
     result &&
     result.image === image &&
@@ -129,12 +140,44 @@ export default function Preview({
       setError(String(e));
     }
   }
-  const hasArt = !!(clip || master),
-    previewLabel = clip
-      ? "Animation preview"
-      : master
-        ? "Character master"
-        : "Style preview · supplied reference";
+  useEffect(() => {
+    if (!master || clip) return;
+    let canceled = false;
+    loadImage(master)
+      .then((img) => {
+        const c = canvas.current;
+        if (!c || canceled) return;
+        c.width = masterPixels;
+        c.height = masterPixels;
+        const ctx = c.getContext("2d");
+        if (!ctx) return;
+        ctx.imageSmoothingEnabled = false;
+        const ratio = Math.min(
+            masterPixels / img.naturalWidth,
+            masterPixels / img.naturalHeight,
+          ),
+          w = Math.round(img.naturalWidth * ratio),
+          h = Math.round(img.naturalHeight * ratio);
+        ctx.drawImage(
+          img,
+          Math.round((masterPixels - w) / 2),
+          Math.round((masterPixels - h) / 2),
+          w,
+          h,
+        );
+      })
+      .catch((e) => {
+        if (!canceled) setError(String(e));
+      });
+    return () => {
+      canceled = true;
+    };
+  }, [master, clip, masterPixels]);
+  const previewLabel = clip
+    ? "Animation preview"
+    : master
+      ? "Character master"
+      : "Character canvas";
   return (
     <section className='relative min-w-0' aria-label='Character preview'>
       <div className='relative isolate flex min-h-80 flex-col items-center justify-center overflow-hidden lg:min-h-104'>
@@ -227,17 +270,19 @@ export default function Preview({
                 <div className='animate-pulse text-xs text-muted'>
                   Reading frames…
                 </div>
-              ) : (
-                <img
-                  draggable={false}
-                  src={master ?? sampleImage}
-                  alt={
-                    master
-                      ? "Generated master character"
-                      : "Example sprite from the reference library"
-                  }
-                  className={`pixel object-contain ${master ? "max-h-full max-w-full" : "h-44 max-w-56 sm:h-52"} ${!hasArt ? "style-float" : ""}`}
+              ) : master ? (
+                <canvas
+                  ref={canvas}
+                  className='pixel aspect-square w-full max-w-72 object-contain'
+                  aria-label='Generated master character at game resolution'
                 />
+              ) : (
+                <div className='text-center text-muted'>
+                  <span className='block text-4xl font-light'>✳</span>
+                  <span className='mt-4 block text-xs'>
+                    Your character appears here
+                  </span>
+                </div>
               )}
             </div>
           </div>
@@ -360,6 +405,12 @@ export default function Preview({
               ))}
             </div>
           )}
+          {result?.warnings.length && frames ? (
+            <p className='text-center text-[11px] text-[#885d32]'>
+              {result.warnings.length} frame checks need review · open Sheet &
+              settings
+            </p>
+          ) : null}
           {sheetOpen && (
             <div className='rounded-2xl bg-white/55 p-4 text-xs'>
               <div className='relative mx-auto mb-4 w-fit max-w-full overflow-hidden rounded-lg checker'>
@@ -471,6 +522,38 @@ export default function Preview({
                   <Download size={13} /> Source atlas
                 </button>
               </div>
+              {clip.events?.map((event, i) => (
+                <label key={i} className='mt-3 flex items-center gap-2'>
+                  {event.name} event frame{" "}
+                  <input
+                    className='field w-20'
+                    type='number'
+                    min={1}
+                    max={clip.grid.count}
+                    disabled={busy}
+                    value={event.frame + 1}
+                    onChange={(e) =>
+                      onChange({
+                        ...clip,
+                        events: clip.events?.map((v, j) =>
+                          j === i
+                            ? {
+                                ...v,
+                                frame: Math.max(
+                                  0,
+                                  Math.min(
+                                    clip.grid.count - 1,
+                                    (Number(e.target.value) || 1) - 1,
+                                  ),
+                                ),
+                              }
+                            : v,
+                        ),
+                      })
+                    }
+                  />
+                </label>
+              ))}
               {frames &&
                 result?.warnings.map((w) => (
                   <p key={w} className='mt-2 text-[#885d32]'>

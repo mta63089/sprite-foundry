@@ -1,3 +1,4 @@
+import type { PaletteId, WorldId } from "./catalog.ts";
 import type { Archetype, StyleStrictness } from "./references.ts";
 import type { StyleId } from "./styles.ts";
 export const ACTIONS = [
@@ -17,7 +18,7 @@ export const ACTIONS = [
     fps: 12,
     loop: true,
     motion:
-      "two complete alternating step phases with contact, passing, lift, and plant poses; in-place walk",
+      "one complete alternating left/right stride cycle with contact, passing, lift, and plant poses; in-place walk",
   },
   {
     id: "run",
@@ -30,12 +31,82 @@ export const ACTIONS = [
   },
   {
     id: "attack",
-    label: "Attack",
+    label: "Primary attack",
     frames: 16,
     fps: 16,
     loop: false,
     motion:
       "anticipation, windup, strike, follow-through and return to ready stance; weapon stays fully inside cell",
+  },
+  {
+    id: "attack-heavy",
+    label: "Heavy attack",
+    frames: 12,
+    fps: 12,
+    loop: false,
+    motion:
+      "a large deliberate heavy strike, deep windup, strong follow-through and slow recovery",
+  },
+  {
+    id: "attack-alt",
+    label: "Alternate attack",
+    frames: 8,
+    fps: 14,
+    loop: false,
+    motion:
+      "a distinct alternate attack using a different trajectory than the primary attack",
+  },
+  {
+    id: "shoot",
+    label: "Shoot",
+    frames: 8,
+    fps: 12,
+    loop: false,
+    motion:
+      "ready ranged weapon, aim, release projectile offscreen, recoil and recover",
+  },
+  {
+    id: "shoot-alt",
+    label: "Alternate shot",
+    frames: 12,
+    fps: 14,
+    loop: false,
+    motion: "distinct charged or rapid ranged attack, aim, release, recover",
+  },
+  {
+    id: "cast-alt",
+    label: "Alternate cast",
+    frames: 12,
+    fps: 12,
+    loop: false,
+    motion:
+      "different deliberate magical gesture with buildup, release and recovery",
+  },
+  {
+    id: "special",
+    label: "Special move",
+    frames: 12,
+    fps: 14,
+    loop: false,
+    motion:
+      "signature ability based on character brief, dramatic anticipation, decisive execution and recovery",
+  },
+  {
+    id: "block",
+    label: "Block",
+    frames: 8,
+    fps: 10,
+    loop: false,
+    motion: "raise defense, brace for impact, absorb force, return to ready",
+  },
+  {
+    id: "dodge",
+    label: "Dodge",
+    frames: 8,
+    fps: 16,
+    loop: false,
+    motion:
+      "quick lean and evasive step in place, recover without changing facing",
   },
   {
     id: "interact",
@@ -100,6 +171,12 @@ export type Settings = {
   archetype?: Archetype;
   styleStrictness?: StyleStrictness;
   style?: StyleId;
+  world?: WorldId;
+  worldNotes?: string;
+  paletteId?: PaletteId;
+  selectedActions?: Action[];
+  animationMode?: "precise" | "single";
+  moveNotes?: Partial<Record<Action, string>>;
 };
 export type Grid = {
   cols: number;
@@ -121,6 +198,15 @@ export type Clip = {
   source: "generated" | "sample" | "imported";
   pixels: number;
   updated: number;
+  events?: {
+    frame: number;
+    name: string;
+  }[];
+  reviewWarnings?: string[];
+};
+export type AnimationDraft = {
+  fingerprint: string;
+  parts: string[];
 };
 export type Project = {
   id: string;
@@ -128,18 +214,26 @@ export type Project = {
   master: string | null;
   clips: Record<string, Clip>;
   updated: number;
+  drafts?: Partial<Record<Action, AnimationDraft>>;
+  conceptHistory?: {
+    names: string[];
+    descriptions: string[];
+  };
 };
 export const DEFAULT_SETTINGS: Settings = {
   name: "Untitled unit",
   description: "",
   kind: "human",
   pixels: 96,
-  quality: "medium",
+  quality: "high",
   density: "fluid",
   palette: "",
   references: true,
   archetype: "auto",
   styleStrictness: "strict",
+  world: "iron",
+  paletteId: "ember",
+  animationMode: "precise",
 };
 export const keyFor = (action: Action, direction: Direction) =>
   `${action}-${direction}`;
@@ -160,6 +254,17 @@ export function frameCount(
   density: Settings["density"],
 ): number {
   return density === "fluid" ? actionInfo(action).frames : 8;
+}
+// Write-time constructors: call from event handlers or asynchronous mutation
+// workflows, never while deriving the rendered UI.
+export function touchProject(project: Project, updated = Date.now()): Project {
+  return { ...project, updated };
+}
+export function createClip(
+  clip: Omit<Clip, "updated">,
+  updated = Date.now(),
+): Clip {
+  return { ...clip, updated };
 }
 export function newProject(): Project {
   return {
@@ -239,13 +344,27 @@ export function cellRect(width: number, height: number, g: Grid, i: number) {
     h: Math.round(top + ((bottom - top) * (row + 1)) / g.rows) - y,
   };
 }
-
 export const CANONICAL_DIRECTION = "E" as const;
 export function canonicalClip(p: Project, action: Action): Clip | undefined {
   return p.clips[keyFor(action, "E")] ?? p.clips[keyFor(action, "SE")];
 }
+export function enabledActions(s: Settings): Action[] {
+  return (
+    s.selectedActions ?? [
+      "idle",
+      "walk",
+      "run",
+      "attack",
+      "attack-heavy",
+      "attack-alt",
+      "interact",
+      "hit",
+      "die",
+    ]
+  );
+}
 export function missingActions(p: Project): Action[] {
-  return ACTIONS.filter((a) => !canonicalClip(p, a.id)).map((a) => a.id);
+  return enabledActions(p.settings).filter((a) => !canonicalClip(p, a));
 }
 export function missingName(s: Settings) {
   return !s.name.trim() || s.name.trim() === "Untitled unit";
@@ -254,6 +373,6 @@ export function generationPlan(p: Project) {
   return {
     text: missingName(p.settings) || !p.settings.description.trim() ? 1 : 0,
     master: p.master ? 0 : 1,
-    actions: p.master ? missingActions(p) : ACTIONS.map((a) => a.id),
+    actions: p.master ? missingActions(p) : enabledActions(p.settings),
   };
 }

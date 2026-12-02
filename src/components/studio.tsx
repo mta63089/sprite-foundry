@@ -1,27 +1,49 @@
 "use client";
 import {
+  getPalette,
+  getWorld,
+  WORLDS,
+  type Sample,
+  type WorldId,
+} from "@/lib/catalog";
+import { appendHistory, type Concept, type ConceptMode } from "@/lib/concepts";
+import {
+  actionInfo,
   ACTIONS,
   CANONICAL_DIRECTION,
-  actionInfo,
   canonicalClip,
+  createClip,
   defaultGrid,
+  enabledActions,
   frameCount,
   generationPlan,
   keyFor,
   missingName,
   newProject,
-  sampleProject,
+  touchProject,
   type Action,
   type Clip,
   type Project,
   type Settings,
 } from "@/lib/model";
-import { exportProject, loadImage, readFileData } from "@/lib/sprites";
+import {
+  actionGroup,
+  batchCount,
+  motionFingerprint,
+  remainingRequests,
+  suggestedEvents,
+} from "@/lib/motion";
+import {
+  assemblePoseBatches,
+  exportProject,
+  inspectPoseBatch,
+  loadImage,
+  readFileData,
+  sliceClip,
+} from "@/lib/sprites";
 import { deleteProject, listProjects, saveProject } from "@/lib/storage";
-import { STYLES, getStyle, type StyleId } from "@/lib/styles";
 import {
   ArrowDownToLine,
-  ArrowUpRight,
   Check,
   ChevronDown,
   FolderOpen,
@@ -35,44 +57,43 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import Catalog from "./catalog";
 import Preview from "./preview";
-
-type ConceptMode = "name" | "description" | "both";
 async function request<T>(endpoint: string, body: unknown): Promise<T> {
-  const response = await fetch(endpoint, {
+  const r = await fetch(endpoint, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || "Request failed.");
-  return data as T;
+  const d = await r.json();
+  if (!r.ok) throw new Error(d.error || "Request failed.");
+  return d as T;
 }
-const makeProject = () => {
-  const p = newProject();
-  return { ...p, settings: { ...p.settings, style: "classic" as const } };
-};
+const groups = ["Basics", "Melee", "Ranged", "Magic", "Special"];
 export default function Studio() {
-  const [project, setProject] = useState<Project>(makeProject);
-  const [library, setLibrary] = useState<Project[]>([]);
-  const [action, setAction] = useState<Action>("idle");
-  const [flipped, setFlipped] = useState(false);
-  const [busy, setBusy] = useState("");
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
-  const [dialog, setDialog] = useState<"projects" | "settings" | "all" | null>(
-    null,
-  );
-  const [exporting, setExporting] = useState(false);
-  const [stopRequested, setStopRequested] = useState(false);
-  const [dropOver, setDropOver] = useState(false);
-  const [previewVersion, setPreviewVersion] = useState(0);
-  const current = useRef(project);
-  const busyRef = useRef(false);
-  const stop = useRef(false);
-  const saveQueue = useRef<Promise<unknown>>(Promise.resolve());
-  const masterInput = useRef<HTMLInputElement>(null);
-  const sheetInput = useRef<HTMLInputElement>(null);
+  const [project, setProject] = useState<Project>(newProject),
+    [library, setLibrary] = useState<Project[]>([]),
+    [samples, setSamples] = useState<Sample[]>([]),
+    [action, setAction] = useState<Action>("idle"),
+    [flipped, setFlipped] = useState(false),
+    [busy, setBusy] = useState(""),
+    [error, setError] = useState(""),
+    [notice, setNotice] = useState(""),
+    [dialog, setDialog] = useState<
+      "projects" | "settings" | "all" | "sample" | null
+    >(null),
+    [revisionId, setRevisionId] = useState<WorldId>("iron"),
+    [revision, setRevision] = useState(""),
+    [exporting, setExporting] = useState(false),
+    [stopRequested, setStopRequested] = useState(false),
+    [previewVersion, setPreviewVersion] = useState(0),
+    [showMoves, setShowMoves] = useState(false);
+  const current = useRef(project),
+    busyRef = useRef(false),
+    stop = useRef(false),
+    saveQueue = useRef<Promise<unknown>>(Promise.resolve()),
+    masterInput = useRef<HTMLInputElement>(null),
+    sheetInput = useRef<HTMLInputElement>(null);
   useEffect(() => {
     let ignore = false;
     listProjects()
@@ -81,36 +102,98 @@ export default function Studio() {
           setLibrary((old) => [
             ...old,
             ...p.filter(
-              (item) => !old.some((existing) => existing.id === item.id),
+              (item) =>
+                !old.some((existing) => existing.id === item.id) &&
+                item.id !== "sample",
             ),
           ]);
       })
       .catch(() => {
         if (!ignore)
           setNotice(
-            "Browser storage is unavailable. Export your work before closing.",
+            "Browser storage unavailable. Export your work before closing.",
           );
+      });
+    fetch("/api/showcase", { cache: "no-store" })
+      .then((r) => {
+        if (!r.ok) throw new Error("Could not load showcase");
+        return r.json();
+      })
+      .then(async (d) => {
+        if (ignore) return;
+        const existing: Sample[] = d.samples ?? [];
+        setSamples(existing);
+        if (
+          !d.configured ||
+          !d.autoBuild ||
+          busyRef.current ||
+          existing.length === WORLDS.length
+        )
+          return;
+        // Explicit server opt-in. Automatic setup is attempted once per browser; cached samples are reused across browsers.
+        try {
+          if (localStorage.getItem("sprite-foundry-showcase-autobuild-v1"))
+            return;
+          localStorage.setItem("sprite-foundry-showcase-autobuild-v1", "1");
+        } catch {
+          return;
+        }
+        busyRef.current = true;
+        stop.current = false;
+        setStopRequested(false);
+        setBusy("Preparing original showcases");
+        try {
+          for (const w of WORLDS.filter(
+            (w) => !existing.some((x) => x.id === w.id),
+          )) {
+            if (ignore || stop.current) break;
+            setBusy(`Creating ${w.name} showcase`);
+            const sample = await request<Sample>("/api/showcase", {
+              id: w.id,
+              revision: "",
+              replace: false,
+            });
+            if (!ignore)
+              setSamples((old) => [
+                ...old.filter((x) => x.id !== sample.id),
+                sample,
+              ]);
+          }
+          if (!ignore) setNotice("Showcase progress saved on the server.");
+        } catch (e) {
+          if (!ignore) setError(e instanceof Error ? e.message : String(e));
+        } finally {
+          busyRef.current = false;
+          if (!ignore) setBusy("");
+        }
+      })
+      .catch(() => {
+        if (!ignore) setNotice("Could not load the generated showcase.");
       });
     return () => {
       ignore = true;
     };
   }, []);
   function commit(p: Project) {
-    const next = { ...p, updated: Date.now() };
+    const next = touchProject(p);
     current.current = next;
     setProject(next);
-    if (next.id !== "sample") {
-      setLibrary((old) => [next, ...old.filter((x) => x.id !== next.id)]);
-      saveQueue.current = saveQueue.current
-        .catch(() => {})
-        .then(() => saveProject(next))
-        .catch(() =>
-          setNotice("Could not save locally. Export your work before closing."),
-        );
-    }
+    setLibrary((old) => [next, ...old.filter((x) => x.id !== next.id)]);
+    saveQueue.current = saveQueue.current
+      .catch(() => {})
+      .then(() => saveProject(next))
+      .catch(() =>
+        setNotice("Could not save locally. Export your work before closing."),
+      );
   }
   function load(p: Project) {
     if (busyRef.current) return;
+    p = {
+      ...p,
+      clips: Object.fromEntries(
+        Object.entries(p.clips).filter(([, c]) => c.source !== "sample"),
+      ),
+    };
     current.current = p;
     setProject(p);
     setAction(ACTIONS.find((a) => canonicalClip(p, a.id))?.id ?? "idle");
@@ -120,25 +203,31 @@ export default function Studio() {
     setError("");
     setNotice("");
   }
-  function create() {
-    if (busyRef.current) return;
-    load(makeProject());
-  }
-  function editable() {
-    const p = current.current;
-    return p.id === "sample" ? { ...p, id: crypto.randomUUID() } : p;
-  }
   function editSettings(patch: Partial<Settings>) {
     if (busyRef.current) return;
-    const p = editable();
+    const p = current.current;
     commit({ ...p, settings: { ...p.settings, ...patch } });
+    if (
+      p.master &&
+      ["description", "world", "paletteId", "kind"].some((k) => k in patch)
+    )
+      setNotice(
+        "Design changes apply to future artwork. Regenerate the master before animating a different design.",
+      );
   }
   const s = project.settings,
-    style = getStyle(s.style),
     clip = canonicalClip(project, action),
     plan = generationPlan(project),
-    clipCount = ACTIONS.filter((a) => canonicalClip(project, a.id)).length;
-  const disabled = !!busy || exporting;
+    selected = enabledActions(s),
+    imageCount =
+      plan.master +
+      plan.actions.reduce(
+        (sum, a) =>
+          sum +
+          (project.master ? remainingRequests(project, a) : batchCount(s, a)),
+        0,
+      ),
+    disabled = !!busy || exporting;
   function start(label: string) {
     if (busyRef.current || exporting) return false;
     busyRef.current = true;
@@ -157,41 +246,58 @@ export default function Studio() {
     setError(e instanceof Error ? e.message : String(e));
   }
   async function concept(mode: ConceptMode) {
-    const p = editable(),
-      settings = p.settings;
-    const result = await request<
-      Pick<Settings, "name" | "description" | "kind">
-    >("/api/concept", {
+    const p = current.current,
+      settings = p.settings,
+      h = p.conceptHistory ?? { names: [], descriptions: [] };
+    const result = await request<Concept>("/api/concept", {
       mode,
       name: missingName(settings) ? "" : settings.name,
       description: settings.description,
-      style: getStyle(settings.style).id,
+      world: getWorld(settings.world).id,
+      worldNotes: settings.worldNotes ?? "",
+      paletteId: getPalette(settings.paletteId).id,
       kind: settings.kind,
+      names: h.names,
+      descriptions: h.descriptions,
     });
+    const name = mode === "description" ? settings.name : result.name,
+      description = mode === "name" ? settings.description : result.description;
     commit({
       ...p,
       settings: {
         ...settings,
-        ...(mode !== "description" ? { name: result.name } : {}),
-        ...(mode !== "name"
-          ? {
-              description: result.description,
-              kind: result.kind,
-              archetype: "auto" as const,
-            }
+        name,
+        description,
+        ...(mode === "both"
+          ? { kind: result.kind, archetype: "auto" as const }
           : {}),
+      },
+      conceptHistory: {
+        names:
+          mode === "description"
+            ? h.names
+            : appendHistory(appendHistory(h.names, settings.name), name),
+        descriptions:
+          mode === "name"
+            ? h.descriptions
+            : appendHistory(
+                appendHistory(h.descriptions, settings.description),
+                description,
+              ),
       },
     });
   }
   async function generateText(mode: ConceptMode) {
     if (
-      !start(
-        mode === "name" ? "Naming your character" : "Writing character concept",
-      )
+      !start(mode === "name" ? "Finding a new name" : "Inventing a new concept")
     )
       return;
     try {
       await concept(mode);
+      if (current.current.master && mode !== "name")
+        setNotice(
+          "New concept saved. Regenerate the character master to apply it to the artwork.",
+        );
     } catch (e) {
       fail(e);
     } finally {
@@ -199,31 +305,32 @@ export default function Studio() {
     }
   }
   async function master() {
-    const p = editable();
-    const { image } = await request<{ image: string }>("/api/generate", {
-      type: "master",
-      settings: p.settings,
-    });
-    commit({ ...p, master: image, clips: {} });
+    const p = current.current;
+    const { image } = await request<{
+      image: string;
+    }>("/api/generate", { type: "master", settings: p.settings });
+    await loadImage(image);
+    commit({ ...p, master: image, clips: {}, drafts: {} });
+    await saveQueue.current;
     setPreviewVersion((v) => v + 1);
   }
   async function generateCharacter() {
     const p = current.current;
     if (!p.settings.description.trim()) {
-      setError("Add a description or use the generate icon beside it.");
+      setError("Write or generate a character description first.");
       return;
     }
     if (
-      Object.keys(p.clips).length &&
+      p.master &&
       !window.confirm(
-        "Create a new character master? Existing animation sheets will be replaced only after the new master succeeds.",
+        "Generate a new master? Existing animations and drafts will be cleared only if the new master succeeds.",
       )
     )
       return;
-    if (!start("Designing your character")) return;
+    if (!start("Designing character")) return;
     try {
       await master();
-      setNotice("Character ready. Pick an animation to bring it to life.");
+      setNotice("Character ready. Choose an action to animate.");
     } catch (e) {
       fail(e);
     } finally {
@@ -231,38 +338,108 @@ export default function Studio() {
     }
   }
   async function generateClip(a: Action) {
-    const p = editable();
-    if (!p.master) throw new Error("Create or import a character first.");
-    const { image } = await request<{ image: string }>("/api/generate", {
-      type: "clip",
-      settings: p.settings,
-      master: p.master,
-      action: a,
-      direction: CANONICAL_DIRECTION,
-    });
-    const info = actionInfo(a);
-    const c: Clip = {
+    let p = current.current;
+    if (!p.master) throw new Error("Generate or import a character first.");
+    const settings = p.settings,
+      info = actionInfo(a),
+      count = frameCount(a, settings.density),
+      fingerprint = motionFingerprint(p, a);
+    let image: string,
+      warnings: string[] = [];
+    if (settings.animationMode === "single") {
+      const r = await request<{
+        image: string;
+      }>("/api/generate", {
+        type: "clip",
+        settings,
+        master: p.master,
+        action: a,
+        direction: CANONICAL_DIRECTION,
+      });
+      image = r.image;
+    } else {
+      const draft = p.drafts?.[a];
+      const parts = draft?.fingerprint === fingerprint ? [...draft.parts] : [];
+      const total = batchCount(settings, a);
+      for (let i = parts.length; i < total; i++) {
+        if (stop.current) return false;
+        setBusy(`${info.label} · pose batch ${i + 1}/${total}`);
+        const anchor = i
+          ? (await inspectPoseBatch(parts[i - 1])).anchor
+          : undefined;
+        const r = await request<{
+          image: string;
+        }>("/api/generate", {
+          type: "clip",
+          settings,
+          master: p.master,
+          action: a,
+          direction: CANONICAL_DIRECTION,
+          part: i,
+          anchor,
+        });
+        await inspectPoseBatch(r.image);
+        parts.push(r.image);
+        p = {
+          ...current.current,
+          drafts: {
+            ...current.current.drafts,
+            [a]: { fingerprint, parts: [...parts] },
+          },
+        };
+        commit(p);
+        await saveQueue.current;
+      }
+      const assembled = await assemblePoseBatches(parts);
+      image = assembled.image;
+      warnings = assembled.warnings;
+    }
+    p = current.current;
+    const c = createClip({
       action: a,
       direction: CANONICAL_DIRECTION,
       image,
-      grid: defaultGrid(frameCount(a, p.settings.density)),
+      grid: defaultGrid(count),
       fps: info.fps,
       loop: info.loop,
       source: "generated",
-      pixels: p.settings.pixels,
-      updated: Date.now(),
-    };
+      pixels: settings.pixels,
+      events: suggestedEvents(a, count),
+      reviewWarnings: warnings.slice(),
+    });
+    const review = await sliceClip(c);
+    warnings.push(...review.warnings);
+    const drafts = { ...p.drafts };
+    delete drafts[a];
     commit({
       ...p,
+      drafts,
       clips: { ...p.clips, [keyFor(a, CANONICAL_DIRECTION)]: c },
     });
+    await saveQueue.current;
     setPreviewVersion((v) => v + 1);
+    if (warnings.length)
+      setNotice(
+        `${info.label} saved with frame warnings. Open Sheet & settings to inspect the result.`,
+      );
+    return true;
   }
   async function generateOne() {
-    if (!start(`Animating ${actionInfo(action).label.toLowerCase()}`)) return;
+    if (!project.master) {
+      setError("Generate a character first.");
+      return;
+    }
+    const cost = remainingRequests(project, action);
+    if (
+      !window.confirm(
+        `${actionInfo(action).label}: ${cost} image request${cost === 1 ? "" : "s"}${project.drafts?.[action] ? " (resuming compatible saved batches)" : ""}. Continue?`,
+      )
+    )
+      return;
+    if (!start(`Animating ${actionInfo(action).label}`)) return;
     try {
-      await generateClip(action);
-      setNotice("Animation saved.");
+      const done = await generateClip(action);
+      if (!done) setNotice("Stopped. Completed batches are saved.");
     } catch (e) {
       fail(e);
     } finally {
@@ -270,63 +447,115 @@ export default function Studio() {
     }
   }
   async function generateAll() {
-    if (!start("Starting character build")) return;
+    if (!start("Starting selected actions")) return;
     setDialog(null);
     try {
-      const initial = current.current,
-        hasDescription = !!initial.settings.description.trim(),
-        hasName = !missingName(initial.settings);
-      if (!hasName || !hasDescription) {
-        setBusy("Creating character concept");
-        await concept(
-          hasDescription ? "name" : hasName ? "description" : "both",
-        );
+      const p = current.current,
+        hasDesc = !!p.settings.description.trim(),
+        hasName = !missingName(p.settings);
+      if (!hasDesc || !hasName) {
+        setBusy("Creating concept");
+        await concept(hasDesc ? "name" : hasName ? "description" : "both");
       }
       if (stop.current) return;
       if (!current.current.master) {
-        setBusy("Designing character master");
+        setBusy("Designing master");
         await master();
       }
-      const pending = generationPlan(current.current).actions;
-      for (const [i, a] of pending.entries()) {
+      for (const a of generationPlan(current.current).actions) {
         if (stop.current) break;
-        setBusy(
-          `Animating ${actionInfo(a).label.toLowerCase()} · ${i + 1}/${pending.length}`,
-        );
         setAction(a);
-        await generateClip(a);
+        if (!(await generateClip(a))) break;
       }
       setNotice(
         stop.current
-          ? "Stopped. Completed work is saved."
-          : "Character and all animations are ready.",
+          ? "Stopped. Completed batches are saved."
+          : "Selected animations completed. Review frames and suggested event markers before export.",
       );
     } catch (e) {
       setError(
-        `${e instanceof Error ? e.message : String(e)} Completed work is saved; Generate all resumes missing items.`,
+        `${e instanceof Error ? e.message : String(e)}. Completed batches are saved; Generate all resumes missing actions.`,
       );
     } finally {
-      if (stop.current) setNotice("Stopped. Completed work is saved.");
+      if (stop.current) setNotice("Stopped. Completed batches are saved.");
+      finish();
+    }
+  }
+  async function buildShowcase() {
+    const missing = WORLDS.filter((w) => !samples.some((x) => x.id === w.id));
+    if (
+      !missing.length ||
+      !window.confirm(
+        `Create ${missing.length} original showcase images using ${missing.length} paid image requests? They will be cached on this server and reused.`,
+      ) ||
+      !start("Creating showcase")
+    )
+      return;
+    try {
+      for (const w of missing) {
+        if (stop.current) break;
+        setBusy(`Creating ${w.name} showcase`);
+        const sample = await request<Sample>("/api/showcase", {
+          id: w.id,
+          revision: "",
+          replace: false,
+        });
+        setSamples((old) => [...old.filter((x) => x.id !== sample.id), sample]);
+      }
+      setNotice("Showcase progress saved on the server.");
+    } catch (e) {
+      fail(e);
+    } finally {
+      finish();
+    }
+  }
+  async function reviseShowcase() {
+    if (
+      !window.confirm(
+        "Generate one new showcase image? The previous sample remains until the request succeeds.",
+      ) ||
+      !start("Revising showcase")
+    )
+      return;
+    setDialog(null);
+    try {
+      const sample = await request<Sample>("/api/showcase", {
+        id: revisionId,
+        revision,
+        replace: true,
+      });
+      setSamples((old) => [...old.filter((x) => x.id !== sample.id), sample]);
+      if (getWorld(current.current.settings.world).id === revisionId)
+        commit({
+          ...current.current,
+          settings: { ...current.current.settings, worldNotes: revision },
+        });
+      setNotice(
+        "Showcase updated. Its revised art direction applies to future generations in this world.",
+      );
+    } catch (e) {
+      fail(e);
+    } finally {
       finish();
     }
   }
   function updateClip(c: Clip) {
     if (busyRef.current) return;
-    const p = editable();
+    const p = current.current;
     commit({ ...p, clips: { ...p.clips, [keyFor(c.action, c.direction)]: c } });
   }
   async function importImage(file: File | undefined, isMaster: boolean) {
     if (!file || disabled) return;
     if (
       !["image/png", "image/jpeg", "image/webp"].includes(file.type) ||
-      file.size > 8_000_000
+      file.size > 8000000
     ) {
       setError("Use PNG, JPEG or WebP under 8 MB.");
       return;
     }
     if (
       isMaster &&
-      Object.keys(current.current.clips).length &&
+      current.current.master &&
       !window.confirm("Replace master and clear existing clips?")
     )
       return;
@@ -334,38 +563,47 @@ export default function Studio() {
     try {
       const image = await readFileData(file);
       await loadImage(image);
-      const p = editable();
-      if (isMaster) commit({ ...p, master: image, clips: {} });
+      const p = current.current;
+      if (isMaster) commit({ ...p, master: image, clips: {}, drafts: {} });
       else {
-        const a = actionInfo(action);
-        const c: Clip = {
-          action,
-          direction: CANONICAL_DIRECTION,
-          image,
-          grid: defaultGrid(frameCount(action, p.settings.density)),
-          fps: a.fps,
-          loop: a.loop,
-          source: "imported",
-          pixels: p.settings.pixels,
-          updated: Date.now(),
-        };
-        commit({
-          ...p,
-          clips: { ...p.clips, [keyFor(action, CANONICAL_DIRECTION)]: c },
-        });
+        const a = actionInfo(action),
+          count = frameCount(action, p.settings.density);
+        updateImported(
+          { ...p },
+          createClip({
+            action,
+            direction: CANONICAL_DIRECTION,
+            image,
+            grid: defaultGrid(count),
+            fps: a.fps,
+            loop: a.loop,
+            source: "imported",
+            pixels: p.settings.pixels,
+            events: suggestedEvents(action, count),
+          }),
+        );
       }
       setPreviewVersion((v) => v + 1);
       setDialog(null);
       setNotice(
         isMaster
           ? "Character imported."
-          : "Sheet imported. Open Sheet & settings to adjust the grid.",
+          : "Sheet imported. Adjust the grid in Sheet & settings.",
       );
     } catch (e) {
       fail(e);
     } finally {
       finish();
     }
+  }
+  function updateImported(p: Project, c: Clip) {
+    const drafts = { ...p.drafts };
+    delete drafts[c.action];
+    commit({
+      ...p,
+      drafts,
+      clips: { ...p.clips, [keyFor(c.action, c.direction)]: c },
+    });
   }
   async function doExport() {
     if (disabled) return;
@@ -380,28 +618,36 @@ export default function Studio() {
       setExporting(false);
     }
   }
-  function chooseStyle(id: StyleId) {
-    editSettings({ style: id, styleStrictness: "strict", references: true });
-  }
   function removeClip() {
-    const c = canonicalClip(current.current, action);
-    if (!c || !window.confirm("Remove this animation?")) return;
-    const p = editable(),
-      clips = { ...p.clips };
+    if (!clip || !window.confirm("Remove this animation?")) return;
+    const p = current.current,
+      clips = { ...p.clips },
+      drafts = { ...p.drafts };
     delete clips[keyFor(action, "E")];
     delete clips[keyFor(action, "SE")];
-    commit({ ...p, clips });
+    delete drafts[action];
+    commit({ ...p, clips, drafts });
     setPreviewVersion((v) => v + 1);
-    setDialog(null);
   }
+  function toggleAction(a: Action) {
+    editSettings({
+      selectedActions: selected.includes(a)
+        ? selected.filter((x) => x !== a)
+        : [...selected, a],
+    });
+  }
+  const requestLabel = remainingRequests(project, action),
+    compatibleDraft =
+      project.drafts?.[action]?.fingerprint ===
+      motionFingerprint(project, action);
   return (
-    <main className='mx-auto min-h-screen max-w-380 px-5 pb-10 sm:px-9 lg:px-12'>
-      <header className='flex flex-wrap items-center justify-between gap-4 py-6 sm:py-8'>
+    <main className='mx-auto min-h-screen max-w-360 px-5 pb-14 sm:px-9 lg:px-14'>
+      <header className='flex flex-wrap items-center justify-between gap-3 py-6'>
         <div className='flex items-center gap-3'>
           <span className='flex size-10 items-center justify-center rounded-[14px] bg-ink text-[#e0d9ff]'>
-            <ScanLine size={24} strokeWidth={2.5} />
+            <ScanLine size={23} />
           </span>
-          <span className='text-[21px] font-black tracking-[-.07em]'>
+          <span className='text-xl font-black tracking-[-.07em]'>
             spritefoundry<span className='text-[#8b79bd]'>.</span>
           </span>
         </div>
@@ -411,292 +657,305 @@ export default function Studio() {
             disabled={disabled}
             onClick={() => setDialog("projects")}
           >
-            <FolderOpen size={16} />
-            <span className='hidden sm:inline'>Projects</span>
+            <FolderOpen size={16} /> Projects
           </button>
           <button
             className='subtle-button'
             disabled={disabled}
-            onClick={create}
+            onClick={() => load(newProject())}
           >
-            <Plus size={16} />
-            <span className='hidden sm:inline'>New</span>
+            <Plus size={16} /> New
           </button>
           <button
             className='dark-button'
             disabled={
               disabled ||
-              (!Object.keys(project.clips).length && !project.master)
+              (!project.master && !Object.keys(project.clips).length)
             }
             onClick={doExport}
           >
-            {exporting ? (
-              <LoaderCircle className='animate-spin' size={16} />
-            ) : (
-              <ArrowDownToLine size={16} />
-            )}{" "}
-            Export
+            <ArrowDownToLine size={16} /> Export
           </button>
         </nav>
       </header>
-      <div className='flex flex-wrap items-end justify-between gap-4 pt-4 pb-7 sm:pt-8'>
+      <div className='flex flex-wrap items-end justify-between gap-4 pt-6 pb-7'>
         <div>
-          <p className='eyebrow mb-2'>Character studio / 01</p>
-          <h1 className='text-[clamp(2.6rem,6vw,5rem)] leading-[.92] font-medium tracking-[-.085em]'>
-            Make a character<span className='text-[#9382bf]'>.</span>
+          <p className='eyebrow'>Character atelier</p>
+          <h1 className='mt-2 text-[clamp(2.6rem,6vw,4.6rem)] leading-none font-medium tracking-[-.075em]'>
+            Make a character.
           </h1>
         </div>
         <button
-          className='subtle-button'
-          aria-label='Advanced settings'
+          className='dark-button'
           disabled={disabled}
-          onClick={() => setDialog("settings")}
+          onClick={() => setDialog("all")}
         >
-          <Settings2 size={17} /> Settings
+          <Sparkles size={18} /> Generate all
         </button>
       </div>
-      <section
-        className={`relative rounded-[2rem] bg-stage p-5 transition-shadow duration-300 sm:p-8 ${dropOver ? "ring-2 ring-[#a495d1] ring-offset-4" : ""}`}
-        onDragOver={(e) => {
-          if (
-            !disabled &&
-            e.dataTransfer.types.includes("application/x-sprite-style")
-          ) {
-            e.preventDefault();
-            e.dataTransfer.dropEffect = "copy";
-            setDropOver(true);
-          }
+      <Catalog
+        settings={s}
+        samples={samples}
+        busy={disabled}
+        onPalette={(paletteId) => editSettings({ paletteId, palette: "" })}
+        onWorld={(world) =>
+          editSettings({
+            world,
+            style: undefined,
+            worldNotes: samples.find((x) => x.id === world)?.revision ?? "",
+          })
+        }
+        onBuild={buildShowcase}
+        onRevise={(id) => {
+          setRevisionId(id);
+          setRevision(samples.find((x) => x.id === id)?.revision ?? "");
+          setDialog("sample");
         }}
-        onDragLeave={(e) => {
-          if (
-            !(e.relatedTarget instanceof Node) ||
-            !e.currentTarget.contains(e.relatedTarget)
-          )
-            setDropOver(false);
-        }}
-        onDrop={(e) => {
-          e.preventDefault();
-          setDropOver(false);
-          const value = e.dataTransfer.getData("application/x-sprite-style");
-          if (!disabled && STYLES.some((x) => x.id === value))
-            chooseStyle(value as StyleId);
-        }}
-      >
-        <div className='grid items-start gap-8 lg:grid-cols-[168px_minmax(0,1fr)_minmax(235px,285px)] lg:gap-6 xl:gap-10'>
-          <aside className='min-w-0'>
-            <p className='eyebrow mb-3'>01 / Art direction</p>
-            <h2 className='mb-4 text-base font-semibold tracking-tight'>
-              Find your style
-            </h2>
-            <div className='grid grid-cols-3 gap-2 lg:grid-cols-1 lg:gap-3'>
-              {STYLES.map((p) => (
-                <button
-                  key={p.id}
-                  draggable={!disabled}
-                  disabled={disabled}
-                  aria-pressed={style.id === p.id}
-                  onDragStart={(e) => {
-                    e.dataTransfer.setData("application/x-sprite-style", p.id);
-                    e.dataTransfer.effectAllowed = "copy";
-                  }}
-                  onClick={() => chooseStyle(p.id)}
-                  className={`group relative overflow-hidden rounded-2xl p-2 text-left transition-all duration-300 hover:-translate-y-1 ${style.id === p.id ? "bg-white/80 shadow-sm ring-1 ring-ink/25" : "bg-white/25 hover:bg-white/60"}`}
-                >
-                  <div
-                    className='relative flex h-20 items-center justify-center rounded-xl lg:h-24'
-                    style={{ backgroundColor: p.color }}
-                  >
-                    <img
-                      draggable={false}
-                      src={p.image}
-                      alt=''
-                      className='pixel h-16 max-w-full object-contain transition-transform duration-300 group-hover:scale-110 lg:h-20'
-                    />
-                    {style.id === p.id && (
-                      <span className='absolute top-1.5 right-1.5 flex size-5 items-center justify-center rounded-full bg-ink text-white'>
-                        <Check size={12} />
-                      </span>
-                    )}
-                  </div>
-                  <span className='mt-2 block text-[12px] font-semibold'>
-                    {p.name}
-                  </span>
-                  <span className='hidden text-[10px] text-muted sm:block'>
-                    {p.caption}
-                  </span>
-                </button>
-              ))}
-            </div>
-            <p className='mt-3 hidden text-[10px] leading-relaxed text-muted lg:block'>
-              Select or drag a style onto the canvas. Samples from your
-              reference pack.
-            </p>
-          </aside>
-          <div className='min-w-0'>
-            <Preview
-              key={`${previewVersion}-${action}`}
-              clip={clip}
-              master={project.master}
-              sampleImage={style.image}
-              flipped={flipped}
-              onFlip={() => setFlipped((v) => !v)}
-              onChange={updateClip}
-              busy={disabled}
-              name={s.name}
-            />
-            <div className='mt-5 flex flex-wrap justify-center gap-1.5'>
-              {ACTIONS.map((a) => (
-                <button
-                  key={a.id}
-                  aria-pressed={action === a.id}
-                  onClick={() => setAction(a.id)}
-                  disabled={disabled}
-                  className={`flex items-center gap-1.5 rounded-full px-3 py-2 text-[11px] font-semibold transition-colors ${action === a.id ? "bg-ink text-white" : "bg-white/35 text-muted hover:bg-white hover:text-ink"}`}
-                >
-                  {canonicalClip(project, a.id) && (
-                    <span
-                      className={`size-1.5 rounded-full ${action === a.id ? "bg-[#d8ceff]" : "bg-[#789b78]"}`}
-                    />
-                  )}{" "}
-                  {a.label}
-                </button>
-              ))}
-            </div>
-            <button
-              className='mx-auto mt-3 flex items-center gap-2 rounded-full px-4 py-2 text-xs font-semibold text-ink transition-colors hover:bg-white/60'
-              disabled={disabled || !project.master || !s.description.trim()}
-              onClick={generateOne}
-            >
-              <Sparkles size={15} />
-              {clip ? "Regenerate" : "Generate"}{" "}
-              {actionInfo(action).label.toLowerCase()}
-            </button>
-          </div>
-          <aside className='min-w-0 pt-0 lg:pt-1'>
-            <p className='eyebrow mb-3'>02 / Identity</p>
-            <div className='flex items-center justify-between gap-2'>
-              <label className='text-xs text-muted' htmlFor='character-name'>
+      />
+      <section className='relative mt-7 rounded-4xl bg-stage p-5 sm:p-8'>
+        <div className='mb-4 flex justify-between'>
+          <p className='eyebrow'>03 / Character & motion</p>
+          <button
+            className='subtle-button'
+            disabled={disabled}
+            onClick={() => setDialog("settings")}
+          >
+            <Settings2 size={16} /> Settings
+          </button>
+        </div>
+        <div className='grid items-start gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)]'>
+          <div className='space-y-5 pt-3'>
+            <div>
+              <label className='eyebrow' htmlFor='unit-name'>
                 Name
               </label>
-              <button
-                className='icon-button'
-                title='Generate name'
-                aria-label='Generate name'
-                disabled={disabled}
-                onClick={() => generateText("name")}
-              >
-                <Sparkles size={17} />
-              </button>
+              <div className='mt-2 flex items-center gap-2'>
+                <input
+                  id='unit-name'
+                  className='min-w-0 flex-1 bg-transparent text-3xl font-semibold tracking-tight outline-none'
+                  value={s.name}
+                  maxLength={100}
+                  disabled={disabled}
+                  onChange={(e) => editSettings({ name: e.target.value })}
+                />
+                <button
+                  className='icon-button'
+                  disabled={disabled}
+                  aria-label='Generate another name'
+                  title='Generate another name'
+                  onClick={() => generateText("name")}
+                >
+                  <Sparkles size={19} />
+                </button>
+              </div>
             </div>
-            <input
-              id='character-name'
-              className='w-full border-b border-ink/15 bg-transparent pb-3 text-2xl font-semibold tracking-[-.045em] outline-none placeholder:text-ink/35 focus:border-ink'
-              placeholder='Untitled character'
-              maxLength={100}
-              disabled={disabled}
-              value={missingName(s) ? "" : s.name}
-              onChange={(e) => editSettings({ name: e.target.value })}
-            />
-            <div className='mt-7 flex items-center justify-between'>
-              <label htmlFor='description' className='text-xs text-muted'>
-                Description
-              </label>
-              <button
-                className='icon-button'
-                title='Generate description'
-                aria-label='Generate description'
+            <div>
+              <div className='flex items-center justify-between'>
+                <label className='eyebrow' htmlFor='unit-description'>
+                  Visual concept
+                </label>
+                <button
+                  className='icon-button'
+                  disabled={disabled}
+                  aria-label='Generate a different description'
+                  title='Generate a different description'
+                  onClick={() => generateText("description")}
+                >
+                  <Sparkles size={18} />
+                </button>
+              </div>
+              <textarea
+                id='unit-description'
+                className='field min-h-36 resize-y bg-white/50 leading-relaxed'
+                value={s.description}
+                maxLength={2500}
                 disabled={disabled}
-                onClick={() => generateText("description")}
-              >
-                <Sparkles size={17} />
-              </button>
+                onChange={(e) => editSettings({ description: e.target.value })}
+                placeholder='A weathered mercenary with a jagged sword, layered leather armor…'
+              />
             </div>
-            <textarea
-              id='description'
-              className='min-h-40 w-full resize-y rounded-2xl bg-white/45 p-3.5 text-sm leading-relaxed outline-none transition-colors placeholder:text-muted/70 focus:bg-white/80'
-              placeholder='A wandering knight, a forest creature, a battle-worn mage…'
-              maxLength={2500}
-              disabled={disabled}
-              value={s.description}
-              onChange={(e) => editSettings({ description: e.target.value })}
-            />
-            <div className='mt-4 flex flex-wrap gap-1.5'>
-              {(["human", "monster", "creature", "mounted"] as const).map(
-                (kind) => (
+            <div className='flex flex-wrap gap-2'>
+              {(["human", "monster", "mounted", "creature"] as const).map(
+                (k) => (
                   <button
-                    key={kind}
-                    className={`rounded-full px-3 py-1.5 text-[10px] font-medium capitalize ${s.kind === kind ? "bg-white text-ink ring-1 ring-ink/20" : "text-muted hover:bg-white/60"}`}
-                    aria-pressed={s.kind === kind}
+                    key={k}
+                    aria-pressed={s.kind === k}
                     disabled={disabled}
-                    onClick={() => editSettings({ kind, archetype: "auto" })}
+                    className={`rounded-full px-3 py-1.5 text-xs capitalize transition ${s.kind === k ? "bg-ink text-white" : "bg-white/65 hover:bg-white"}`}
+                    onClick={() => editSettings({ kind: k, archetype: "auto" })}
                   >
-                    {kind === "human" ? "Humanoid" : kind}
+                    {k}
                   </button>
                 ),
               )}
             </div>
-            <div className='mt-7 space-y-2'>
-              <button
-                className='dark-button w-full py-3.5'
-                disabled={disabled || !s.description.trim()}
-                onClick={generateCharacter}
-              >
-                <Sparkles size={17} />
-                {project.master ? "Regenerate character" : "Generate character"}
-              </button>
-              <button
-                className='flex w-full items-center justify-center gap-2 rounded-full bg-white/75 px-4 py-3 text-sm font-semibold transition-colors hover:bg-white'
-                disabled={
-                  disabled ||
-                  (!plan.text && !plan.master && !plan.actions.length)
-                }
-                onClick={() => setDialog("all")}
-              >
-                <Sparkles size={16} /> Generate all <ArrowUpRight size={15} />
-              </button>
-              <p className='pt-1 text-center text-[10px] leading-relaxed text-muted'>
-                {clipCount}/8 animations · both facings included
-              </p>
-            </div>
-          </aside>
-        </div>
-        {busy && (
-          <div
-            className='mt-5 flex flex-wrap items-center gap-3 rounded-2xl bg-white/70 px-4 py-3 text-xs'
-            role='status'
-          >
-            <LoaderCircle size={17} className='animate-spin' />
-            <span className='flex-1 font-medium'>{busy}</span>
             <button
-              className='subtle-button text-[11px]'
-              disabled={stopRequested}
-              onClick={() => {
-                stop.current = true;
-                setStopRequested(true);
-              }}
+              className='dark-button w-full'
+              disabled={disabled || !s.description.trim()}
+              onClick={generateCharacter}
             >
-              {stopRequested ? "Stopping after request…" : "Stop after request"}
+              <Sparkles size={17} />
+              {project.master ? "Regenerate character" : "Generate character"}
+            </button>
+            <button
+              className='subtle-button'
+              disabled={disabled}
+              onClick={() => masterInput.current?.click()}
+            >
+              <Upload size={14} /> Import character
             </button>
           </div>
-        )}
+          <Preview
+            key={`${project.id}-${action}-${previewVersion}`}
+            clip={clip}
+            master={project.master}
+            masterPixels={s.pixels}
+            flipped={flipped}
+            onFlip={() => setFlipped((v) => !v)}
+            onChange={updateClip}
+            busy={disabled}
+            name={s.name}
+          />
+        </div>
+        <div className='mt-5 border-t border-ink/10 pt-5'>
+          <div className='flex flex-wrap items-center justify-between gap-2'>
+            <div>
+              <p className='eyebrow'>04 / Motion library</p>
+              <h2 className='mt-1 text-xl font-semibold tracking-tight'>
+                Give it life.
+              </h2>
+            </div>
+            <button
+              className='subtle-button'
+              onClick={() => setShowMoves((v) => !v)}
+              aria-expanded={showMoves}
+            >
+              {selected.length} actions in build{" "}
+              <ChevronDown
+                size={15}
+                className={showMoves ? "rotate-180" : ""}
+              />
+            </button>
+          </div>
+          {showMoves && (
+            <div className='my-3 grid gap-4 rounded-xl bg-white/45 p-4 sm:grid-cols-2 lg:grid-cols-5'>
+              {groups.map((g) => (
+                <div key={g}>
+                  <p className='eyebrow mb-2'>{g}</p>
+                  {ACTIONS.filter((a) => actionGroup(a.id) === g).map((a) => (
+                    <label className='mb-2 flex gap-2 text-xs' key={a.id}>
+                      <input
+                        type='checkbox'
+                        checked={selected.includes(a.id)}
+                        disabled={disabled}
+                        onChange={() => toggleAction(a.id)}
+                        className='accent-ink'
+                      />
+                      {a.label}
+                    </label>
+                  ))}
+                </div>
+              ))}
+            </div>
+          )}
+          <div className='scrollbar mt-3 flex gap-2 overflow-x-auto pb-2'>
+            {ACTIONS.filter(
+              (a) =>
+                selected.includes(a.id) ||
+                canonicalClip(project, a.id) ||
+                a.id === action,
+            ).map((a) => (
+              <button
+                key={a.id}
+                disabled={disabled}
+                aria-pressed={action === a.id}
+                onClick={() => setAction(a.id)}
+                className={`flex shrink-0 items-center gap-2 rounded-full px-4 py-2.5 text-xs transition ${action === a.id ? "bg-ink text-white" : "bg-white/70 hover:bg-white"}`}
+              >
+                {a.label}
+                {canonicalClip(project, a.id) && <Check size={12} />}
+              </button>
+            ))}
+          </div>
+          <div className='mt-4 flex flex-wrap items-end gap-3'>
+            <label className='min-w-48 flex-1'>
+              <span className='eyebrow'>
+                {actionInfo(action).label} direction (optional)
+              </span>
+              <input
+                className='field mt-1'
+                maxLength={1000}
+                disabled={disabled}
+                value={s.moveNotes?.[action] ?? ""}
+                onChange={(e) =>
+                  editSettings({
+                    moveNotes: { ...s.moveNotes, [action]: e.target.value },
+                  })
+                }
+                placeholder='e.g. low sweeping slash, two-handed windup…'
+              />
+            </label>
+            <button
+              className='dark-button'
+              disabled={disabled || !project.master}
+              onClick={generateOne}
+            >
+              <Sparkles size={16} />
+              {compatibleDraft
+                ? "Resume"
+                : clip
+                  ? "Regenerate"
+                  : "Generate"} · {requestLabel} request
+              {requestLabel === 1 ? "" : "s"}
+            </button>
+            <button
+              className='icon-button'
+              title='Import sprite sheet'
+              aria-label='Import sprite sheet'
+              disabled={disabled}
+              onClick={() => sheetInput.current?.click()}
+            >
+              <Upload size={16} />
+            </button>
+            {project.drafts?.[action] && (
+              <button
+                className='subtle-button'
+                disabled={disabled}
+                onClick={() => {
+                  if (
+                    !window.confirm(
+                      "Discard cached pose batches for this action? The completed animation, if any, will stay.",
+                    )
+                  )
+                    return;
+                  const p = current.current,
+                    drafts = { ...p.drafts };
+                  delete drafts[action];
+                  commit({ ...p, drafts });
+                }}
+              >
+                Discard draft
+              </button>
+            )}
+            {clip && (
+              <button
+                className='icon-button'
+                title='Remove animation'
+                aria-label='Remove animation'
+                disabled={disabled}
+                onClick={removeClip}
+              >
+                <Trash2 size={16} />
+              </button>
+            )}
+          </div>
+        </div>
       </section>
-      {(error || notice) && (
-        <p
-          role={error ? "alert" : "status"}
-          className={`mt-4 text-sm ${error ? "text-red-700" : "text-muted"}`}
-        >
-          {error || notice}
-        </p>
-      )}
-      <footer className='flex flex-wrap items-center justify-between gap-2 pt-5 text-[11px] text-muted'>
-        <span>Made for pixels. Built for movement.</span>
-        <span>Local workspace · PNG + JSON export</span>
-      </footer>
       <input
         ref={masterInput}
         type='file'
-        hidden
         accept='image/png,image/jpeg,image/webp'
+        hidden
         onChange={(e) => {
           void importImage(e.target.files?.[0], true);
           e.target.value = "";
@@ -705,35 +964,60 @@ export default function Studio() {
       <input
         ref={sheetInput}
         type='file'
-        hidden
         accept='image/png,image/jpeg,image/webp'
+        hidden
         onChange={(e) => {
           void importImage(e.target.files?.[0], false);
           e.target.value = "";
         }}
       />
+      {(busy || error || notice) && (
+        <div
+          className='mt-4 flex flex-wrap items-center gap-3 rounded-2xl bg-white px-4 py-3 text-sm'
+          role={error ? "alert" : "status"}
+        >
+          {busy && (
+            <>
+              <LoaderCircle size={17} className='animate-spin' />
+              <span>{busy}</span>
+              <button
+                className='subtle-button ml-auto'
+                disabled={stopRequested}
+                onClick={() => {
+                  stop.current = true;
+                  setStopRequested(true);
+                }}
+              >
+                {stopRequested
+                  ? "Stopping after request"
+                  : "Stop after request"}
+              </button>
+            </>
+          )}
+          {error && <span className='text-red-700'>{error}</span>}
+          {notice && <span className='text-muted'>{notice}</span>}
+        </div>
+      )}
       {dialog && (
         <div
-          className='fixed inset-0 z-50 flex items-center justify-center bg-ink/25 p-4 backdrop-blur-sm'
+          className='fixed inset-0 z-50 flex items-center justify-center bg-ink/35 p-5 backdrop-blur-sm'
           onClick={() => setDialog(null)}
-          onKeyDown={(e) => {
-            if (e.key === "Escape") setDialog(null);
-          }}
         >
           <section
-            className='enter max-h-[90dvh] w-full max-w-md overflow-auto rounded-3xl bg-paper p-6 shadow-xl'
             role='dialog'
             aria-modal='true'
-            aria-label={dialog === "all" ? "Generate all" : dialog}
+            className='enter max-h-[85vh] w-full max-w-lg overflow-y-auto rounded-3xl bg-paper p-6 shadow-xl'
             onClick={(e) => e.stopPropagation()}
           >
             <div className='mb-5 flex items-center justify-between'>
-              <h2 className='text-2xl font-semibold tracking-tight'>
+              <h2 className='text-xl font-semibold tracking-tight'>
                 {dialog === "projects"
-                  ? "Your projects"
+                  ? "Your characters"
                   : dialog === "settings"
                     ? "Studio settings"
-                    : "Generate all"}
+                    : dialog === "sample"
+                      ? "Showcase art direction"
+                      : "Generate selected actions"}
               </h2>
               <button
                 className='icon-button'
@@ -743,87 +1027,29 @@ export default function Studio() {
                 <X size={20} />
               </button>
             </div>
-            {dialog === "all" && (
-              <>
-                <p className='text-sm leading-relaxed text-muted'>
-                  Complete the missing parts of this character.{" "}
-                  {plan.master && clipCount
-                    ? "A new master will replace the existing demo or imported clips after it succeeds."
-                    : "Existing artwork and animations will be retained."}{" "}
-                  Each image is a separate paid API request.
-                </p>
-                <div className='my-5 space-y-2 rounded-2xl bg-stage p-4 text-sm'>
-                  <div className='flex justify-between'>
-                    <span>Character concept</span>
-                    <strong>
-                      {plan.text} text{" "}
-                      {plan.text === 1 ? "request" : "requests"}
-                    </strong>
-                  </div>
-                  <div className='flex justify-between'>
-                    <span>Character master</span>
-                    <strong>{plan.master}</strong>
-                  </div>
-                  <div className='flex justify-between'>
-                    <span>Animations</span>
-                    <strong>{plan.actions.length}</strong>
-                  </div>
-                  <div className='border-t border-ink/10 pt-3 text-lg font-semibold'>
-                    Up to {plan.master + plan.actions.length} image requests
-                  </div>
-                  <p className='text-xs text-muted'>
-                    {plan.master
-                      ? "Includes all eight actions after a new master. "
-                      : " "}
-                    Both facings use the same artwork. No automatic retries.
-                  </p>
-                </div>
-                <button
-                  className='dark-button w-full'
-                  disabled={disabled}
-                  onClick={generateAll}
-                >
-                  <Sparkles size={17} /> Start generation
-                </button>
-              </>
-            )}
             {dialog === "projects" && (
               <div className='space-y-2'>
-                <button className='dark-button mb-2 w-full' onClick={create}>
-                  <Plus size={16} /> New character
-                </button>
-                <button
-                  className='project-row'
-                  onClick={() => load(sampleProject())}
-                >
-                  <span>Royal lancer · animation demo</span>
-                  <ArrowUpRight size={15} />
-                </button>
+                {library.length === 0 && (
+                  <p className='text-sm text-muted'>No saved projects yet.</p>
+                )}
                 {library.map((p) => (
-                  <div className='flex gap-1' key={p.id}>
-                    <button
-                      className='project-row flex-1'
-                      onClick={() => load(p)}
-                    >
-                      <span className='truncate'>
-                        {p.settings.name || "Untitled character"}
-                      </span>
-                      <span className='shrink-0 text-[10px] text-muted'>
-                        {ACTIONS.filter((a) => canonicalClip(p, a.id)).length}{" "}
-                        clips
-                      </span>
+                  <div key={p.id} className='flex items-center gap-2'>
+                    <button className='project-row' onClick={() => load(p)}>
+                      {p.settings.name}
+                      <span>{Object.keys(p.clips).length} clips</span>
                     </button>
                     <button
                       className='icon-button'
+                      disabled={disabled}
                       aria-label={`Delete ${p.settings.name}`}
                       onClick={async () => {
-                        if (!window.confirm("Delete this local project?"))
+                        if (!window.confirm(`Delete ${p.settings.name}?`))
                           return;
                         try {
                           await saveQueue.current;
                           await deleteProject(p.id);
                           setLibrary((old) => old.filter((x) => x.id !== p.id));
-                          if (current.current.id === p.id) create();
+                          if (current.current.id === p.id) load(newProject());
                         } catch (e) {
                           fail(e);
                         }
@@ -836,43 +1062,29 @@ export default function Studio() {
               </div>
             )}
             {dialog === "settings" && (
-              <div className='space-y-4 text-sm'>
+              <div className='space-y-4'>
                 <label className='label'>
-                  Output resolution
+                  Animation quality strategy
                   <select
                     className='field mt-1'
-                    value={s.pixels}
+                    value={s.animationMode ?? "precise"}
                     onChange={(e) =>
                       editSettings({
-                        pixels: +e.target.value as Settings["pixels"],
+                        animationMode: e.target
+                          .value as Settings["animationMode"],
                       })
                     }
                   >
-                    {[64, 96, 128, 192].map((x) => (
-                      <option key={x} value={x}>
-                        {x} × {x}
-                      </option>
-                    ))}
+                    <option value='precise'>
+                      Precise · 4 poses per request (Sunburst)
+                    </option>
+                    <option value='single'>
+                      Economy · one sheet per request
+                    </option>
                   </select>
                 </label>
                 <label className='label'>
-                  Render quality
-                  <select
-                    className='field mt-1'
-                    value={s.quality}
-                    onChange={(e) =>
-                      editSettings({
-                        quality: e.target.value as Settings["quality"],
-                      })
-                    }
-                  >
-                    <option value='low'>Draft</option>
-                    <option value='medium'>Balanced</option>
-                    <option value='high'>High</option>
-                  </select>
-                </label>
-                <label className='label'>
-                  Frame count
+                  Frame density
                   <select
                     className='field mt-1'
                     value={s.density}
@@ -882,50 +1094,104 @@ export default function Studio() {
                       })
                     }
                   >
-                    <option value='fluid'>Fluid · 8–16 frames</option>
-                    <option value='standard'>Standard · 8 frames</option>
+                    <option value='standard'>8 frames</option>
+                    <option value='fluid'>
+                      8–16 frames depending on action
+                    </option>
                   </select>
                 </label>
                 <label className='label'>
-                  Palette (optional)
-                  <input
+                  Export cell size
+                  <select
                     className='field mt-1'
-                    maxLength={300}
-                    value={s.palette}
-                    onChange={(e) => editSettings({ palette: e.target.value })}
-                    placeholder='Colors and materials'
-                  />
+                    value={s.pixels}
+                    onChange={(e) =>
+                      editSettings({
+                        pixels: Number(e.target.value) as Settings["pixels"],
+                      })
+                    }
+                  >
+                    {[64, 96, 128, 192].map((p) => (
+                      <option key={p}>{p}</option>
+                    ))}
+                  </select>
                 </label>
-                <details>
-                  <summary className='flex cursor-pointer items-center gap-2 text-xs font-semibold'>
-                    Asset management <ChevronDown size={14} />
-                  </summary>
-                  <div className='mt-3 flex flex-wrap gap-2'>
-                    <button
-                      className='subtle-button'
-                      onClick={() => masterInput.current?.click()}
-                    >
-                      <Upload size={15} /> Import master
-                    </button>
-                    <button
-                      className='subtle-button'
-                      onClick={() => sheetInput.current?.click()}
-                    >
-                      <Upload size={15} /> Import {action}
-                    </button>
-                    {clip && (
-                      <button className='subtle-button' onClick={removeClip}>
-                        <Trash2 size={15} /> Remove {action}
-                      </button>
-                    )}
-                  </div>
-                </details>
-                <p className='text-xs leading-relaxed text-muted'>
-                  Styles and settings apply to future generation. To change an
-                  existing character, regenerate its master. A left-facing
-                  sprite is always a horizontal mirror; asymmetric equipment
-                  will also be mirrored.
+                <label className='label'>
+                  Image quality (master / economy)
+                  <select
+                    className='field mt-1'
+                    value={s.quality}
+                    onChange={(e) =>
+                      editSettings({
+                        quality: e.target.value as Settings["quality"],
+                      })
+                    }
+                  >
+                    {["low", "medium", "high"].map((q) => (
+                      <option key={q}>{q}</option>
+                    ))}
+                  </select>
+                </label>
+                <p className='text-xs text-muted'>
+                  Precise mode uses high image quality and continuity
+                  references. Existing clips are not changed by settings;
+                  regenerate them if needed.
                 </p>
+              </div>
+            )}
+            {dialog === "sample" && (
+              <div className='space-y-4'>
+                <p className='text-sm text-muted'>
+                  {getWorld(revisionId).name} · original three-character
+                  showcase. One paid image request; cached after success.
+                </p>
+                <textarea
+                  className='field min-h-28'
+                  maxLength={1500}
+                  value={revision}
+                  onChange={(e) => setRevision(e.target.value)}
+                  placeholder='What should change about the sample?'
+                />
+                <button className='dark-button w-full' onClick={reviseShowcase}>
+                  <Sparkles size={16} /> Generate showcase
+                </button>
+              </div>
+            )}
+            {dialog === "all" && (
+              <div className='space-y-4'>
+                <p className='text-sm'>
+                  {plan.text} text request · {imageCount} image requests ·{" "}
+                  {plan.actions.length} missing actions. Existing compatible
+                  batches and completed animations will be reused. Samples are
+                  not included in this build.
+                </p>
+                {!project.master && Object.keys(project.clips).length > 0 && (
+                  <p className='text-sm text-amber-800'>
+                    Creating a new master will replace existing imported clips
+                    after the master succeeds.
+                  </p>
+                )}
+                <p className='text-xs text-muted'>
+                  Generation costs vary by model, image size and input reference
+                  tokens. No automatic paid retries. Stop after any request.
+                </p>
+                <div className='flex flex-wrap gap-2'>
+                  {plan.actions.map((a) => (
+                    <span
+                      key={a}
+                      className='rounded-full bg-stage px-3 py-1 text-xs'
+                    >
+                      {actionInfo(a).label}
+                    </span>
+                  ))}
+                </div>
+                <button
+                  className='dark-button w-full'
+                  disabled={!plan.text && !imageCount}
+                  onClick={generateAll}
+                >
+                  <Sparkles size={16} /> Start generation
+                </button>
               </div>
             )}
           </section>

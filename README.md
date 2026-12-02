@@ -1,69 +1,195 @@
-# Sprite Foundry · v0.3
+# Sprite Foundry
 
-A local-first, reference-driven character and motion studio for original tactical RPG sprites. Next.js 16 App Router, React 19, TypeScript, Tailwind CSS 4 and pnpm. No external font downloads, database or background worker.
+Sprite Foundry is a local-first character and animation studio for creating original pixel-art sprites for 2D tactical RPGs and other games.
 
-## Run locally
+I'm building Sprite Foundry to make it easier to turn a character concept into a coherent, playable collection of sprite animations without having to create every frame by hand. The focus is on expressive retro pixel art, visual character creation, and assets that can be integrated into a game engine.
 
-Node.js 22+ and pnpm 10 are required. For an existing v0.2 installation, replace the repository files, preserve `.env.local`, and run `pnpm dev`. No dependencies were added. For a fresh install:
+## Features
+
+- Eight selectable color palettes and six detailed fantasy world designs, presented in visual carousels.
+- Original, AI-generated character showcases that can be revised and reused.
+- Repeatable character name, description, and artwork generation.
+- Sixteen independently configurable animations, including multiple attacks, ranged attacks, casting, and special abilities.
+- Two animation generation strategies: precise four-pose batches or economical single-sheet generation.
+- Interactive character preview with playback, frame scrubbing, FPS controls, zoom, panning, and reversible facing.
+- Sprite sheet inspection, frame validation, and editable gameplay event markers.
+- Local project persistence, resumable generation, and ZIP exports containing game-ready assets.
+
+## Tech stack
+
+| Technology | Purpose |
+| --- | --- |
+| Next.js 16 (App Router) | Application framework and server-side API routes |
+| React 19 | Interactive studio |
+| TypeScript | Application and sprite-processing logic |
+| Tailwind CSS 4 | Styling |
+| OpenAI Images and Responses APIs | Character, animation, showcase, and concept generation |
+| IndexedDB | Browser-local project storage |
+| Canvas API and fflate | Sprite processing and ZIP exports |
+| pnpm | Package management |
+
+## Getting started
+
+### Prerequisites
+
+- Node.js 22 or later
+- pnpm 10 (the project specifies pnpm 10.15.1)
+- An OpenAI API key with access to the configured models and available API credits for generation
+
+### Installation
+
+Clone the repository and install its dependencies:
 
 ```bash
+git clone https://github.com/mta63089/sprite-foundry.git
+cd sprite-foundry
 pnpm install
 cp .env.example .env.local
-# Add your OpenAI API key to .env.local.
+```
+
+Add an OpenAI API key to `.env.local`. The example configuration includes the application's model defaults:
+
+```dotenv
+OPENAI_API_KEY=your_api_key
+OPENAI_IMAGE_MODEL=gpt-image-2.6-flare
+OPENAI_ANIMATION_MODEL=gpt-image-2.6-sunburst
+OPENAI_TEXT_MODEL=gpt-4.1-mini
+SPRITE_FOUNDRY_AUTO_SHOWCASE=0
+```
+
+Only the API key is required for generation when the default models are available to your API account. Model overrides are optional. Keep the key server-side and never commit `.env.local` or expose the key through a `NEXT_PUBLIC_` variable.
+
+| Variable | Description |
+| --- | --- |
+| `OPENAI_API_KEY` | API credential used for text and image generation. |
+| `OPENAI_IMAGE_MODEL` | Model for character masters, showcases, and economy-mode animations. |
+| `OPENAI_ANIMATION_MODEL` | Model for precise-mode animation batches. |
+| `OPENAI_TEXT_MODEL` | Model for name and character description generation. |
+| `SPRITE_FOUNDRY_AUTO_SHOWCASE` | Set to `1` to automatically attempt initialization of missing showcases on the first browser visit; defaults to `0`. |
+
+Start the development server:
+
+```bash
 pnpm dev
 ```
 
-Open http://localhost:3000. To bind only to loopback, run `pnpm dev --hostname 127.0.0.1`. The visual style gallery, reference demo, importing and exporting work without a key. `pnpm build && pnpm start` starts a production build locally. Do not expose the server to the public Internet without adding authentication and spending quotas. The process-local request locks and same-origin checks are not substitutes for authentication. The hosting runtime must support Node and long-running image requests.
+Open [http://localhost:3000](http://localhost:3000). For loopback-only development access, use `pnpm dev --hostname 127.0.0.1` instead. Restart the server after changing environment variables.
 
-## Studio
+### Production build
 
-- **Art direction:** three visual treatments (Classic, Gilded, Nocturne), all rooted in the supplied Vandal Hearts art. Click a sample or drag it onto the shared canvas. The examples are isolated sprites from the supplied reference sheets, not AI-generated examples or guarantees of resulting art. The selected treatment affects future requests, not previously generated artwork.
-- **Identity:** enter a name and brief, or click the sparkle icon beside either field to generate its content. Description generation also chooses a compatible unit kind. The same sparkle icon identifies all generation actions. Unit kind can be set manually. If the master already exists, edits to the brief may cause inconsistency; regenerate its master to change the actual character.
-- **Generate character:** creates one original master facing right in a shallow three-quarter tactical view. Regenerating the master clears previous clips only after successful generation and confirmation when existing clips would be replaced. Import a PNG/JPEG/WebP in Settings instead if you have existing artwork.
-- **Animation:** select an action below the character (idle, walk, run, attack, interact, hit, cast, death), and generate that action. No directional generation grid. New clips are always generated facing right. The arrow below the sprite reverses its facing immediately without an API call. Asymmetric armor, weapons, handedness, etc. are also mirrored.
-- **Preview:** drag the character to pan, zoom in/out, reset the view, flip it, pause/restart, adjust FPS, or scrub through frames. Frames and sheet controls expand on demand. The sample in an empty project is a static style reference, not a generated character. The included paladin reference animation demo is under Projects.
-- **Generate all:** fills missing name/description with at most one text request, creates a master if missing, then sequentially renders missing actions. A fresh project requests at most nine images (one master and eight action sheets) plus one text request. Existing clips are retained when a master exists; a project with clips but no master requires a new master and explicitly warns that those clips will be replaced after the master succeeds. A confirmation displays the request count. Each successful result is saved to IndexedDB. Stop after request prevents later requests; it cannot cancel or refund the active request. Failed requests are not retried automatically. Generate all resumes missing work.
-- **Advanced settings:** resolution, frame density, render quality, optional palette, import/remove assets. The sheet tools allow correction of grid dimensions, margins, frame count, alignment and cell size. Warnings flag empty, identical, opaque-looking or edge-touching frames. Standard requests eight poses; fluid requests 8–16 poses. FPS controls playback, not generated pose count. No interpolation is implemented.
-- **Projects:** saved locally in the browser, not synced. Export a portable backup regularly. Existing v0.2 projects still load. Old E and SE clips are usable in the new preview (E takes precedence). Other legacy facings are retained in project data and raw exports but are not new generation targets. Project JSON is a backup record; no JSON reimport interface is provided.
-- **Export:** ZIP contains both right (E) and left (W) normalized four-column PNG atlases and individual frames, original raw sheets, master, manifest JSON v2 and project JSON. The W frames are horizontally mirrored from the selected E/SE source. Manifest includes source direction, mirrored flag, cell rectangles, timing, loop and warnings. The optional Source atlas download in the sheet inspector exports the original facing only.
-
-## Reference library
-
-The 18 distinct Vandal Hearts sources consist of the class overview plus 17 additional sheets. `display.jpg` was byte-identical to the original overview. Full sheets remain unmodified in `public/references/vandal-hearts/originals/` with attribution intact. The 53 curated crops preserve pixel clusters with nearest-neighbor magnification and remove exact magenta chroma-key backgrounds. The three visual sample PNGs in `public/styles/` are isolated reference sprites. These are supplied game artwork, not generated results.
-
-Reference selection uses deterministic archetype/keyword matching with the chosen visual treatment. Strict mode uses up to three style references, including the selected treatment when space permits. The master is always the first image in animation requests. At most one relevant motion crop is added, and the paladin motion examples are used only for mounted units. Pose crops are not necessarily chronological sequences. Limited creature and polearm references use honest fallbacks. All original reference assets remain available for future refinement. More image inputs can increase billed input tokens.
-
-## APIs
-
-All API calls are server-side. Image generation uses the Images API (multipart edits when references are present, text-only generation otherwise). Text identity generation uses the Responses API with a structured output schema. Configure `.env.local`:
-
-```env
-OPENAI_API_KEY=your_key
-OPENAI_IMAGE_MODEL=gpt-image-2.6-flare
-OPENAI_TEXT_MODEL=gpt-4.1-mini
+```bash
+pnpm build
+pnpm start
 ```
 
-Both model settings are optional because these are the defaults. Your existing image-model override is preserved. API charges are separate from ChatGPT subscriptions. No API key is sent to the browser, and no Codex CLI integration is required. See https://developers.openai.com/api/docs/guides/image-generation and https://developers.openai.com/api/docs/guides/structured-outputs for current API details. Requests are individually billed; no automatic retries. The application has no distributed budget limit.
+The application is designed for local or trusted private use. Public deployment requires authentication, spending quotas, and rate limiting to protect the API key and account balance. The hosting environment must support a Node.js runtime, long-running image requests, and writable persistent storage for showcases. Static-only hosting is not sufficient.
 
-## Art and rights
+## Using the studio
 
-Image generation cannot guarantee consistent anatomy, exact pixel clusters, transparent backgrounds, correct poses or grid placement. Inspect and calibrate outputs before using them in a game. Reference art is included as provided for local development. Confirm permission to redistribute reference assets or derivative art before publishing. Replace the supplied samples with original artwork before public deployment if necessary.
+### Art direction
+
+Choose a palette and world design before creating a character. The world designs are Iron Kingdoms, Aurora Court, Hollow Dominion, Verdant Tribes, Sable Caravans, and Arcane Industry. Each has its own costume, material, silhouette, and atmosphere instructions.
+
+Select **Create showcase** to generate the missing original three-character sample lineups. This requires one paid image request per missing world (up to six). Automatic initialization is optional and disabled by default. Completed samples are cached in `.sprite-foundry/showcase/` on the server and reused across browser sessions. The cache is excluded from Git. A failed or interrupted initialization can be resumed manually without replacing completed samples.
+
+Use the sparkle control on a world to revise its sample with additional art-direction notes. A successful revision replaces the active showcase, and its notes can guide subsequent character generation. Existing character artwork does not change automatically when a different palette or world is selected.
+
+### Character creation
+
+Enter a name and description manually, or generate either field using its sparkle control. The generators request multiple candidates and use recent project history to avoid repeated results. Name-only generation preserves the description; description-only generation preserves the name and character kind.
+
+Generate a character master, or import existing artwork through Settings. The master serves as the visual identity reference for subsequent animation requests. Generating a replacement master clears the previous animation set only after the new master succeeds; the interface requests confirmation when existing clips would be replaced.
+
+### Animation production
+
+Select an action, optionally describe the intended motion, and generate its animation. Choose which actions to include in a full character build.
+
+| Category | Available actions |
+| --- | --- |
+| Movement | Idle, walk, run |
+| Melee | Primary attack, heavy attack, alternate attack |
+| Ranged | Shoot, alternate shot |
+| Magic and abilities | Cast, alternate cast, special move |
+| Defensive | Block, dodge, hit reaction |
+| Other | Interact, death |
+
+The default build selects nine common actions. Additional actions can be enabled as needed.
+
+**Precise mode** generates four chronological poses per request in a regular 2×2 grid. Each batch uses the master image, action-specific motion phases, and, after the first batch, a continuity reference from the preceding pose. Accepted batches are retained in IndexedDB and assembled into a consistent atlas. The number of intended poses ranges from 8 to 16, depending on the action and frame density.
+
+**Economy mode** generates a complete action sheet in one request. It is useful for lower-cost experimentation, though pose continuity and grid accuracy can be less reliable.
+
+The frame inspector flags structural issues such as duplicate poses, empty cells, suspected opaque backgrounds, clipping, and large changes in locomotion silhouette height. These checks do not guarantee correct movement, identity consistency, or foot placement. Review generated animations before integrating them into a game.
+
+**Generate all** fills missing identity fields, creates a master if necessary, and generates the remaining selected actions. Completed animations and compatible partial batches are reused. Generation can stop after the active request, but an in-flight request cannot be canceled or refunded through the studio.
+
+### Preview and export
+
+The preview supports panning, zoom, playback speed adjustment, frame scrubbing, and horizontal facing reversal. Facing reversal mirrors the artwork rather than generating another view; asymmetric equipment and handedness are mirrored too.
+
+Animation event markers identify suggested hit, projectile-release, spell-release, ability, and interaction frames. These can be adjusted before export.
+
+ZIP exports include:
+
+- Transparent PNG sprite sheets for both facings and individual animation frames.
+- JSON manifest v3 containing frame rectangles, nominal anchors, timing, loop settings, and zero-based event markers.
+- Original source images, the character master, and project JSON.
+
+Verify hitboxes, event timing, sprite anchors, root motion, and asymmetric equipment in the target engine. The exported metadata does not automatically implement game combat or movement logic.
+
+## Storage and API costs
+
+Character projects, animation batches, and concept history are stored locally in the browser using IndexedDB. Clearing browser data can remove projects; export important characters regularly. Showcase images and their revision metadata are stored separately on the server under `.sprite-foundry/showcase/`.
+
+OpenAI API usage is billed separately from a ChatGPT subscription. Precise mode requires two to four image requests per action, while economy mode requires one. The studio displays the expected request count before generation and does not automatically retry failed paid requests. Costs depend on the configured model, output settings, and image input tokens. Consult the [OpenAI API documentation](https://developers.openai.com/api/docs) for current availability and pricing.
 
 ## Project structure
 
-- `src/components/studio.tsx`: shared canvas, visual gallery, identity controls, projects, generation orchestration
-- `src/components/preview.tsx`: animation player, mirroring, drag/zoom, frame and grid inspection
-- `src/lib/styles.ts`: visual treatments and samples
-- `src/lib/model.ts`: action and project model, canonical facing, missing-work plan
-- `src/lib/references.ts`: reference ranking and art/motion selection
-- `src/lib/prompts.ts`: master and animation prompts
-- `src/lib/sprites.ts`: slicing, warnings, mirrored atlas/frame export
-- `src/lib/storage.ts`: IndexedDB persistence
-- `src/app/api/generate/route.ts`: image generation endpoint
-- `src/app/api/concept/route.ts`: structured name and description generation
-- `public/styles/`: visual sample thumbnails
-- `public/references/`: original and curated references
+```text
+src/
+  app/
+    api/
+      concept/       Name and description generation
+      generate/      Master and animation generation
+      showcase/      Showcase generation and caching
+  components/
+    catalog.tsx      Palette and world selection
+    studio.tsx       Main character workspace
+    preview.tsx      Playback and frame inspection
+  lib/
+    catalog.ts       Palette and world definitions
+    concepts.ts      Concept novelty checks
+    image-server.ts  Server-side image API integration
+    model.ts         Character and animation data models
+    motion.ts        Pose phases and batch planning
+    prompts.ts       Generation prompts
+    references.ts    Internal art and motion references
+    sprites.ts       Frame processing and ZIP export
+    storage.ts       IndexedDB persistence
+public/
+  references/        Internal source and curated reference artwork
+tests/               Automated tests
+```
 
-## Verification
+## Development
 
-18 dependency-free unit tests passed, core model/prompt/reference/style TypeScript checking passed, and all 13 application source files passed TypeScript syntax transpilation. npm registry DNS is unavailable in the delivery environment, so package installation, actual Next.js build, complete typecheck/lint, interactive browser testing and live paid API calls have not been verified. Run `pnpm test`, `pnpm typecheck`, `pnpm lint`, and `pnpm build` on your machine. A lockfile is created by `pnpm install` if missing.
+| Command | Purpose |
+| --- | --- |
+| `pnpm dev` | Start the development server. |
+| `pnpm test` | Run the Node.js unit tests. |
+| `pnpm typecheck` | Check TypeScript types. |
+| `pnpm lint` | Run ESLint. |
+| `pnpm build` | Create a production build. |
+| `pnpm start` | Serve a production build. |
+
+The automated tests cover project and grid logic, reference selection, motion planning, catalog prompts, concept novelty, and animation event markers. Live API generation and visual animation quality require separate testing.
+
+## Limitations and artwork rights
+
+Sprite Foundry generates raster artwork rather than rigged skeletal animation or 3D models. AI-generated poses can be inconsistent, misaligned, or visually incorrect even when they pass structural validation. Text-history filtering reduces repeated concepts but cannot guarantee semantic uniqueness.
+
+Original generated showcases are used in the studio rather than displaying the source game artwork as selectable examples. Internal reference artwork remains in the project for art direction. Third-party artwork is not claimed as original work; verify the applicable rights and permissions before redistributing references or using generated assets commercially.
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md) for the complete release history, changes, fixes, and migration notes. Each release is documented there and its version matches `package.json`.

@@ -44,14 +44,15 @@ function bounds(c: HTMLCanvasElement) {
       }
   return r < 0 ? null : { x: l, y: t, w: r - l + 1, h: b - t + 1 };
 }
-export async function sliceClip(
-  clip: Clip,
-): Promise<{ frames: HTMLCanvasElement[]; warnings: string[] }> {
+export async function sliceClip(clip: Clip): Promise<{
+  frames: HTMLCanvasElement[];
+  warnings: string[];
+}> {
   const g = clip.grid;
   if (!validateGrid(g)) throw new Error("Grid values are invalid.");
   const img = await loadImage(clip.image);
   const n = clip.pixels;
-  const warnings: string[] = [];
+  const warnings: string[] = [...(clip.reviewWarnings ?? [])];
   const cells = Array.from({ length: g.count }, (_, i) => {
     const r = cellRect(img.naturalWidth, img.naturalHeight, g, i);
     if (r.w < 1 || r.h < 1)
@@ -127,6 +128,13 @@ export async function sliceClip(
     }
     return f;
   });
+  if (["idle", "walk", "run"].includes(clip.action)) {
+    const heights = frames.map((f) => bounds(f)?.h ?? 0).filter(Boolean);
+    if (heights.length > 1 && Math.max(...heights) > Math.min(...heights) * 1.3)
+      warnings.push(
+        "Large silhouette-height changes; check for unwanted size drift.",
+      );
+  }
   const seen = new Map<string, number>();
   const duplicate: number[] = [];
   frames.forEach((f, i) => {
@@ -194,7 +202,7 @@ export async function exportProject(p: Project) {
       clips: unknown[];
     } = {
       name: p.settings.name,
-      version: 2,
+      version: 3,
       facingMode: "horizontal-mirror",
       clips: [],
     };
@@ -231,6 +239,17 @@ export async function exportProject(p: Project) {
         frameWidth: clip.pixels,
         frameHeight: clip.pixels,
         frames: frameRects,
+        origin: {
+          x: clip.pixels / 2,
+          y: Math.round(
+            clip.pixels * (clip.grid.align === "ground" ? 0.95 : 0.82),
+          ),
+        },
+        events: (clip.events ?? []).filter(
+          (e) => e.frame >= 0 && e.frame < frames.length,
+        ),
+        eventNote:
+          "Zero-based suggested event frames; inspect and adjust for actual gameplay timing. Origin is a nominal anchor, not an automatically detected foot position.",
         warnings,
       });
     }
@@ -271,4 +290,81 @@ export function readFileData(file: File): Promise<string> {
     r.onerror = () => reject(new Error("Could not read file."));
     r.readAsDataURL(file);
   });
+}
+/** Validate a small source sheet before spending money on its successor. */
+export async function inspectPoseBatch(image: string) {
+  const img = await loadImage(image);
+  if (img.naturalWidth < 2 || img.naturalHeight < 2)
+    throw new Error("Pose batch is too small.");
+  const g = { ...defaultGridForBatch(), count: 4 };
+  const frames: HTMLCanvasElement[] = [],
+    warnings: string[] = [];
+  for (let i = 0; i < 4; i++) {
+    const r = cellRect(img.naturalWidth, img.naturalHeight, g, i),
+      c = canvas(r.w, r.h),
+      ctx = context(c);
+    ctx.drawImage(img, r.x, r.y, r.w, r.h, 0, 0, r.w, r.h);
+    const b = bounds(c);
+    if (!b)
+      throw new Error(
+        `Generated pose ${i + 1} is empty. This batch was not accepted.`,
+      );
+    const data = ctx.getImageData(0, 0, c.width, c.height).data;
+    let opaque = 0;
+    for (let j = 3; j < data.length; j += 4) if (data[j] > 32) opaque++;
+    if (opaque / (c.width * c.height) > 0.92)
+      throw new Error(
+        `Pose ${i + 1} has an opaque background or fills its cell. This batch was not accepted.`,
+      );
+    if (
+      b.x <= 2 ||
+      b.y <= 2 ||
+      b.x + b.w >= c.width - 2 ||
+      b.y + b.h >= c.height - 2
+    )
+      warnings.push(`Pose ${i + 1} touches a cell edge.`);
+    frames.push(c);
+  }
+  if (new Set(frames.map((f) => f.toDataURL())).size < 2)
+    throw new Error(
+      "All four poses are identical. This batch was not accepted.",
+    );
+  return { frames, warnings, anchor: frames[3].toDataURL("image/png") };
+}
+function defaultGridForBatch() {
+  return {
+    cols: 2,
+    rows: 2,
+    count: 4,
+    left: 0,
+    top: 0,
+    right: 0,
+    bottom: 0,
+    align: "cell" as const,
+  };
+}
+/** Assemble full cells at a single fixed source scale, preserving ground and camera registration. */
+export async function assemblePoseBatches(parts: string[]) {
+  const all: HTMLCanvasElement[] = [],
+    warnings: string[] = [];
+  for (const [i, part] of parts.entries()) {
+    const r = await inspectPoseBatch(part);
+    warnings.push(...r.warnings.map((w) => `Batch ${i + 1}: ${w}`));
+    for (const frame of r.frames) {
+      const c = canvas(512, 512),
+        ctx = context(c);
+      const ratio = Math.min(512 / frame.width, 512 / frame.height),
+        w = Math.round(frame.width * ratio),
+        h = Math.round(frame.height * ratio);
+      ctx.drawImage(
+        frame,
+        Math.round((512 - w) / 2),
+        Math.round((512 - h) / 2),
+        w,
+        h,
+      );
+      all.push(c);
+    }
+  }
+  return { image: atlas(all, 4).toDataURL("image/png"), warnings };
 }
