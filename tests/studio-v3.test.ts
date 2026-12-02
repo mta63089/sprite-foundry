@@ -1,0 +1,13 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {existsSync} from 'node:fs';
+import {ACTIONS,CANONICAL_DIRECTION,DEFAULT_SETTINGS,canonicalClip,generationPlan,sampleProject,type Project,type Clip,type Settings} from '../src/lib/model.ts';
+import {STYLES,getStyle} from '../src/lib/styles.ts';
+import {selectReferences} from '../src/lib/references.ts';
+import {masterPrompt,animationPrompt} from '../src/lib/prompts.ts';
+const blank=():Project=>({id:'test',master:null,settings:{...DEFAULT_SETTINGS,style:'classic'},clips:{},updated:0});
+test('a fresh character uses one master, eight sheets, and one text request',()=>{const plan=generationPlan(blank());assert.equal(plan.text,1);assert.equal(plan.master,1);assert.equal(plan.actions.length,8);assert.equal(CANONICAL_DIRECTION,'E');});
+test('generate all skips completed actions and does not recreate a master',()=>{const p=blank();p.master='existing-master';p.settings={...p.settings,name:'Eira',description:'Armored mage'};p.clips=sampleProject().clips;const plan=generationPlan(p);assert.equal(plan.text,0);assert.equal(plan.master,0);assert.equal(plan.actions.length,4);assert.ok(!plan.actions.includes('idle'));});
+test('an imported sheet without a master correctly counts replacement animation requests',()=>{const p=sampleProject();assert.equal(generationPlan(p).master,1);assert.equal(generationPlan(p).actions.length,8);});
+test('legacy southeast clips are playable; new east clips take precedence',()=>{const p=blank();const clip=sampleProject().clips['idle-E'];const legacy:Clip={...clip,direction:'SE'};p.clips={'idle-SE':legacy};assert.equal(canonicalClip(p,'idle'),legacy);p.clips['idle-E']=clip;assert.equal(canonicalClip(p,'idle'),clip);assert.equal(p.clips['idle-SE'],legacy);});
+test('visual presets have real sprite assets, guide prompts and select references',()=>{for(const preset of STYLES){assert.ok(existsSync(`public${preset.image}`));const s:Settings={...DEFAULT_SETTINGS,style:preset.id,description:'An armored knight'};assert.equal(getStyle(s.style),preset);assert.ok(masterPrompt(s).includes(preset.guidance));assert.ok(selectReferences(s).some(r=>r.file.endsWith(`${preset.reference}-style.png`)));for(const a of ACTIONS)assert.match(animationPrompt(s,a.id,'E'),/All frames face screen-right/);}});
