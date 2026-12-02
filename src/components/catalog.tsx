@@ -72,7 +72,7 @@ export default function Catalog({
         </div>
         <div
           ref={rail}
-          className='scrollbar flex snap-x gap-3 overflow-x-auto pb-3'
+          className='scrollbar flex snap-x gap-3 overflow-x-auto px-2 pt-2 pb-3 scroll-px-2'
         >
           {PALETTES.map((p) => (
             <button
@@ -136,7 +136,7 @@ export default function Catalog({
         </div>
         <div
           ref={worldRail}
-          className='scrollbar flex snap-x gap-3 overflow-x-auto pb-3'
+          className='scrollbar flex snap-x gap-3 overflow-x-auto px-2 pt-2 pb-3 scroll-px-2'
         >
           {WORLDS.map((w) => {
             const sample = samples.find((s) => s.id === w.id);
